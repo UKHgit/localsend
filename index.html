@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>LocalDrop</title>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://unpkg.com/jsqr@1.4.0/dist/jsQR.js"></script>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f8fafc; }
+    .container { max-width: 500px; margin: 0 auto; padding: 20px; }
+    .card { background: white; border-radius: 16px; box-shadow: 0 4px 20px rgba(0,0,0,0.05); padding: 30px; margin-bottom: 20px; }
+    .qr-placeholder { background: #f1f5f9; border: 2px dashed #cbd5e1; border-radius: 12px; height: 200px; display: flex; align-items: center; justify-content: center; margin-bottom: 20px; }
+    .btn { background: #3b82f6; color: white; border: none; border-radius: 8px; padding: 12px 20px; font-size: 16px; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; margin-bottom: 12px; }
+    .btn-secondary { background: #f1f5f9; color: #64748b; }
+    .dropzone { border: 2px dashed #cbd5e1; border-radius: 12px; padding: 40px 20px; text-align: center; margin-top: 20px; transition: all 0.2s; }
+    .dropzone.active { border-color: #3b82f6; background: #eff6ff; }
+    .status { text-align: center; padding: 15px; border-radius: 12px; margin-top: 20px; }
+    .status.connected { background: #dcfce7; color: #166534; }
+    .status.connecting { background: #ffedd5; color: #9a3412; }
+    .hidden { display: none; }
+    .scanner { position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: black; z-index: 1000; display: flex; flex-direction: column; }
+    .scanner video { width: 100%; height: 80%; object-fit: cover; }
+    .scanner-overlay { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 250px; height: 250px; border: 2px solid white; box-shadow: 0 0 0 9999px rgba(0,0,0,0.5); }
+    .scanner-close { position: absolute; top: 20px; right: 20px; background: white; border: none; width: 40px; height: 40px; border-radius: 50%; font-size: 20px; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useRef } = React;
+
+    function App() {
+      const [connectionState, setConnectionState] = useState('disconnected');
+      const [showScanner, setShowScanner] = useState(false);
+      const [localId, setLocalId] = useState('');
+      const [remoteId, setRemoteId] = useState('');
+      const [isInitiator, setIsInitiator] = useState(false);
+      
+      const videoRef = useRef(null);
+      const pcRef = useRef(null);
+      const dcRef = useRef(null);
+      const scanIntervalRef = useRef(null);
+
+      useEffect(() => {
+        // Generate local ID
+        setLocalId(Math.random().toString(36).substring(2, 10));
+        
+        // Initialize WebRTC
+        const pc = new RTCPeerConnection({ iceServers: [] });
+        pcRef.current = pc;
+        
+        pc.onicecandidate = event => {
+          if (event.candidate) {
+            console.log('ICE candidate:', event.candidate);
+          }
+        };
+        
+        pc.onconnectionstatechange = () => {
+          setConnectionState(pc.connectionState);
+        };
+        
+        pc.ondatachannel = event => {
+          setupDataChannel(event.channel);
+        };
+        
+        return () => {
+          pc.close();
+        };
+      }, []);
+
+      const setupDataChannel = (channel) => {
+        dcRef.current = channel;
+        
+        channel.onopen = () => {
+          setConnectionState('connected');
+        };
+        
+        channel.onmessage = event => {
+          if (event.data instanceof ArrayBuffer) {
+            const blob = new Blob([event.data]);
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = 'received-file';
+            a.click();
+            URL.revokeObjectURL(url);
+          }
+        };
+      };
+
+      const createOffer = async () => {
+        setIsInitiator(true);
+        const dc = pcRef.current.createDataChannel('fileTransfer');
+        setupDataChannel(dc);
+        
+        const offer = await pcRef.current.createOffer();
+        await pcRef.current.setLocalDescription(offer);
+        
+        const offerData = {
+          type: 'offer',
+          sdp: offer.sdp,
+          id: localId
+        };
+        
+        // In a real app, we'd show this as QR code
+        prompt('Share this with the other device:', JSON.stringify(offerData));
+      };
+
+      const handleAnswerInput = (answerStr) => {
+        try {
+          const answer = JSON.parse(answerStr);
+          pcRef.current.setRemoteDescription(new RTCSessionDescription(answer));
+        } catch (e) {
+          alert('Invalid answer data');
+        }
+      };
+
+      const createAnswer = async (offerStr) => {
+        try {
+          const offer = JSON.parse(offerStr);
+          setRemoteId(offer.id);
+          setIsInitiator(false);
+          
+          await pcRef.current.setRemoteDescription(new RTCSessionDescription(offer));
+          const answer = await pcRef.current.createAnswer();
+          await pcRef.current.setLocalDescription(answer);
+          
+          const answerData = {
+            type: 'answer',
+            sdp: answer.sdp,
+            id: localId
+          };
+          
+          prompt('Send this back to the other device:', JSON.stringify(answerData));
+        } catch (e) {
+          alert('Invalid offer data');
+        }
+      };
+
+      const startScanner = async () => {
+        setShowScanner(true);
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({ 
+            video: { facingMode: 'environment' } 
+          });
+          
+          if (videoRef.current) {
+            videoRef.current.srcObject = stream;
+          }
+        } catch (err) {
+          alert('Camera access denied');
+          setShowScanner(false);
+        }
+      };
+
+      const stopScanner = () => {
+        if (videoRef.current?.srcObject) {
+          const tracks = videoRef.current.srcObject.getTracks();
+          tracks.forEach(track => track.stop());
+        }
+        setShowScanner(false);
+      };
+
+      const scanFrame = () => {
+        if (!videoRef.current) return;
+        
+        const video = videoRef.current;
+        const canvas = document.createElement('canvas');
+        const ctx = canvas.getContext('2d');
+        
+        if (video.readyState === video.HAVE_ENOUGH_DATA) {
+          canvas.width = video.videoWidth;
+          canvas.height = video.videoHeight;
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+          
+          const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+          const code = jsQR(imageData.data, imageData.width, imageData.height);
+          
+          if (code) {
+            try {
+              createAnswer(code.data);
+              stopScanner();
+              return;
+            } catch (e) {
+              // Not a valid offer, continue scanning
+            }
+          }
+        }
+        
+        scanIntervalRef.current = requestAnimationFrame(scanFrame);
+      };
+
+      useEffect(() => {
+        if (showScanner && videoRef.current) {
+          videoRef.current.onplay = () => {
+            scanIntervalRef.current = requestAnimationFrame(scanFrame);
+          };
+        }
+        
+        return () => {
+          if (scanIntervalRef.current) {
+            cancelAnimationFrame(scanIntervalRef.current);
+          }
+        };
+      }, [showScanner]);
+
+      const handleFileDrop = (e) => {
+        e.preventDefault();
+        if (connectionState !== 'connected') return;
+        
+        const files = e.dataTransfer.files;
+        if (files.length > 0) {
+          sendFile(files[0]);
+        }
+      };
+
+      const handleFileSelect = (e) => {
+        if (connectionState !== 'connected') return;
+        const files = e.target.files;
+        if (files.length > 0) {
+          sendFile(files[0]);
+        }
+      };
+
+      const sendFile = (file) => {
+        if (!dcRef.current || dcRef.current.readyState !== 'open') {
+          alert('Connection not ready');
+          return;
+        }
+        
+        const reader = new FileReader();
+        reader.onload = (e) => {
+          dcRef.current.send(e.target.result);
+          alert(`Sent: ${file.name}`);
+        };
+        reader.readAsArrayBuffer(file);
+      };
+
+      return (
+        <div className="container">
+          <div className="card">
+            <h1 style={{textAlign: 'center', marginBottom: '20px', fontSize: '24px', fontWeight: 'bold'}}>LocalDrop</h1>
+            
+            <div className="qr-placeholder">
+              <div style={{textAlign: 'center'}}>
+                <div style={{fontSize: '48px', marginBottom: '10px'}}>🔗</div>
+                <p>Your ID: {localId}</p>
+              </div>
+            </div>
+            
+            {connectionState === 'disconnected' && (
+              <div>
+                <button className="btn" onClick={createOffer}>
+                  📡 Create Connection
+                </button>
+                <button className="btn btn-secondary" onClick={startScanner}>
+                  📷 Scan QR Code
+                </button>
+                <button 
+                  className="btn btn-secondary" 
+                  onClick={() => {
+                    const offer = prompt('Paste connection data from other device:');
+                    if (offer) createAnswer(offer);
+                  }}
+                >
+                  📋 Paste Connection Data
+                </button>
+              </div>
+            )}
+            
+            {connectionState !== 'disconnected' && (
+              <div className="status" className={`status ${connectionState === 'connected' ? 'connected' : 'connecting'}`}>
+                {connectionState === 'connected' ? '✅ Connected!' : '⏳ Connecting...'}
+                {remoteId && <div>Connected to: {remoteId}</div>}
+              </div>
+            )}
+            
+            {connectionState === 'connected' && (
+              <div 
+                className="dropzone"
+                onDragOver={e => e.preventDefault()}
+                onDrop={handleFileDrop}
+              >
+                <div style={{fontSize: '48px', marginBottom: '10px'}}>📁</div>
+                <p>Drag & drop files here</p>
+                <p style={{marginTop: '10px', color: '#94a3b8'}}>or</p>
+                <input 
+                  type="file" 
+                  onChange={handleFileSelect} 
+                  style={{display: 'none'}} 
+                  id="fileInput" 
+                />
+                <label htmlFor="fileInput" className="btn" style={{display: 'inline-block', marginTop: '15px'}}>
+                  📎 Select File
+                </label>
+              </div>
+            )}
+          </div>
+          
+          {showScanner && (
+            <div className="scanner">
+              <video ref={videoRef} autoPlay playsInline></video>
+              <div className="scanner-overlay"></div>
+              <button className="scanner-close" onClick={stopScanner}>✕</button>
+              <div style={{color: 'white', textAlign: 'center', padding: '20px'}}>
+                Point camera at QR code from other device
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+  </script>
+</body>
+</html>
